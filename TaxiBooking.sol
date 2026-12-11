@@ -35,10 +35,32 @@ contract TaxiBooking {
     event JourneyStarted(address driver, uint256 bookingId);
     event JourneyCompleted(address passenger, uint256 bookingId);
     event FareReleased(address driver, uint256 bookingId, uint256 amount);
+    event BookingCancelled(address passenger, uint256 bookingId);
+    event RefundIssued(address passenger, uint256 bookingId, uint256 amount);
 
     modifier onlyOwner() {
         require(msg.sender == owner, "Only the owner can perform this action.");
         _; 
+    }
+
+    modifier bookingExists(uint256 _bookingId) {
+        require(_bookingId < bookingCount, "Invalid booking ID.");
+        _;
+    }
+
+    modifier onlyPassenger(uint256 _bookingId) {
+        require(msg.sender == bookings[_bookingId].passenger, "Only the passenger of this booking can do this.");
+        _;
+    }
+
+    modifier onlyDriver(uint256 _bookingId) {
+        require(msg.sender == bookings[_bookingId].driver, "Only the driver of this booking can do this.");
+        _;
+    }
+
+    modifier inStatus(uint256 _bookingId, Status _status) {
+        require(bookings[_bookingId].status == _status, "Booking is not in the right state.");
+        _;
     }
 
     constructor() {
@@ -61,9 +83,7 @@ contract TaxiBooking {
     }
 
     
-    function acceptBooking(uint256 _bookingId, uint256 _fare) public {
-        require(_bookingId < bookingCount, "Invalid booking ID.");
-        require(bookings[_bookingId].status == Status.Requested, "Booking is not in the right state.");
+    function acceptBooking(uint256 _bookingId, uint256 _fare) public bookingExists(_bookingId) inStatus(_bookingId, Status.Requested) {
         require(registeredDrivers[msg.sender], "Only registered drivers can accept.");
         require(msg.sender != bookings[_bookingId].passenger, "Passenger cannot be the driver.");
         require(_fare > 0, "Fare must be more than 0.");
@@ -72,43 +92,26 @@ contract TaxiBooking {
         bookings[_bookingId].fare = _fare;
         bookings[_bookingId].status = Status.Accepted;
         emit BookingAccepted(msg.sender, _bookingId, _fare);
-
     }
 
-    function payFare(uint256 _bookingId) public payable {
-        require(_bookingId < bookingCount, "Invalid booking ID.");
-        require(msg.sender == bookings[_bookingId].passenger, "Only the passenger of this booking can do this.");
-        require(bookings[_bookingId].status == Status.Accepted, "Booking is not in the right state.");
+    function payFare(uint256 _bookingId) public payable bookingExists(_bookingId) onlyPassenger(_bookingId) inStatus(_bookingId, Status.Accepted) {
         require(msg.value == bookings[_bookingId].fare, "Incorrect payment amount.");
 
         bookings[_bookingId].status = Status.Paid;
         emit PaymentReceived(msg.sender, _bookingId, msg.value);
-
     }
 
-    function rejectPrice(uint256 _bookingId) public {
-        require(_bookingId < bookingCount, "Invalid booking ID.");
-        require(msg.sender == bookings[_bookingId].passenger, "Only the passenger of this booking can do this.");
-        require(bookings[_bookingId].status == Status.Accepted, "Booking is not in the right state.");
-
+    function rejectPrice(uint256 _bookingId) public bookingExists(_bookingId) onlyPassenger(_bookingId) inStatus(_bookingId, Status.Accepted) {
         bookings[_bookingId].status = Status.Cancelled;
         emit PriceRejected(msg.sender, _bookingId);
     }
 
-    function startJourney(uint256 _bookingId) public {
-        require(_bookingId < bookingCount, "Invalid booking ID.");
-        require(msg.sender == bookings[_bookingId].driver, "Only the driver of this booking can do this.");
-        require(bookings[_bookingId].status == Status.Paid, "Booking is not in the right state.");
-
+    function startJourney(uint256 _bookingId) public bookingExists(_bookingId) onlyDriver(_bookingId) inStatus(_bookingId, Status.Paid) {
         bookings[_bookingId].status = Status.InProgress;
         emit JourneyStarted(msg.sender, _bookingId);
     }
 
-    function completeJourney(uint256 _bookingId) public {
-        require(_bookingId < bookingCount, "Invalid booking ID.");
-        require(msg.sender == bookings[_bookingId].passenger, "Only the passenger of this booking can do this.");
-        require(bookings[_bookingId].status == Status.InProgress, "Booking is not in the right state.");
-
+    function completeJourney(uint256 _bookingId) public bookingExists(_bookingId) onlyPassenger(_bookingId) inStatus(_bookingId, Status.InProgress) {
         Booking storage booking = bookings[_bookingId];
 
         booking.status = Status.Completed;
@@ -117,7 +120,21 @@ contract TaxiBooking {
         (bool sent, ) = payable(booking.driver).call{value: booking.fare}("");
         require(sent, "Payment to driver failed.");
         emit FareReleased(booking.driver, _bookingId, booking.fare);
+    }
 
+    function cancelBooking(uint256 _bookingId) public bookingExists(_bookingId) onlyPassenger(_bookingId) {
+        Booking storage booking = bookings[_bookingId];
+        require(booking.status == Status.Requested || booking.status == Status.Accepted || booking.status == Status.Paid, "Booking can no longer be cancelled.");
+        bool wasPaid = booking.status == Status.Paid;  
+
+        booking.status = Status.Cancelled;
+        emit BookingCancelled(msg.sender, _bookingId);
+
+        if (wasPaid) {
+            (bool sent, ) = payable(booking.passenger).call{value: booking.fare}("");
+            require(sent, "Refund failed.");
+            emit RefundIssued(booking.passenger, _bookingId, booking.fare);
+        }
     }
 
     function getBookingDetails(uint256 _bookingId) public view returns (address passenger, address driver, uint256 fare, Status status){
